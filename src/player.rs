@@ -354,6 +354,11 @@ impl Engine {
         unsafe { self.me.IsPaused().as_bool() }
     }
 
+    /// 탐색이 아직 끝나지 않았나(그동안 현재 시각은 옛 위치일 수 있다)
+    pub fn is_seeking(&self) -> bool {
+        unsafe { self.me.IsSeeking().as_bool() }
+    }
+
     pub fn is_ended(&self) -> bool {
         unsafe { self.me.IsEnded().as_bool() }
     }
@@ -376,6 +381,15 @@ impl Engine {
         let t = if d > 0.0 { secs.clamp(0.0, d - 0.05) } else { secs.max(0.0) };
         unsafe {
             let _ = self.ex.SetCurrentTimeEx(t, MF_MEDIA_ENGINE_SEEK_MODE_NORMAL);
+        }
+    }
+
+    /// 가까운 키프레임으로 빠르게 옮긴다(탐색 막대를 끄는 동안 미리 보기).
+    pub fn seek_fast(&self, secs: f64) {
+        let d = self.duration();
+        let t = if d > 0.0 { secs.clamp(0.0, d - 0.05) } else { secs.max(0.0) };
+        unsafe {
+            let _ = self.ex.SetCurrentTimeEx(t, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
         }
     }
 

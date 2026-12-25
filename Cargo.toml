@@ -4,6 +4,10 @@ version = "0.2.0"
 description = "Windows 동영상 실시간 번역 자막 (영어·일본어 → 한국어, 온디바이스)"
 edition = "2021"
 
+[features]
+# 번역을 내장·외장 GPU(Vulkan)로 돌린다. 빌드에 Vulkan SDK(VULKAN_SDK)가 필요하다.
+gpu = ["llama-cpp-2/vulkan"]
+
 [dependencies]
 sherpa-onnx = { version = "2.0.1", default-features = false, features = ["static"] }
 # 번역(Hy-MT2-1.8B GGUF). llama.cpp를 소스로 빌드한다(CMake, bindgen용 libclang 필요: scripts/build.ps1).
