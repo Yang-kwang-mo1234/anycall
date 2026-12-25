@@ -21,6 +21,9 @@ pub const MAX_SPEECH: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
+    /// --model 을 주지 않았을 때: 일본어는 base가 있으면 base, 없으면 tiny. 영어는 tiny.
+    /// (일본어는 base가 눈에 띄게 정확하고 속도 차이는 작다. 영어 tiny는 충분히 정확하다.)
+    Auto,
     MoonshineTiny,
     MoonshineBase,
 }
@@ -40,11 +43,13 @@ fn model_file(path: String) -> Result<String, String> {
 
 impl Recognizer {
     pub fn load(model: Model, lang: Lang) -> Result<Self, String> {
-        let size = match model {
-            Model::MoonshineTiny => "tiny",
-            Model::MoonshineBase => "base",
+        let dir = |size: &str| format!("models/sherpa-onnx-moonshine-{size}-{}-quantized-2026-02-27", lang.code());
+        let dir = match model {
+            Model::MoonshineTiny => dir("tiny"),
+            Model::MoonshineBase => dir("base"),
+            Model::Auto if lang == Lang::Ja && Path::new(&dir("base")).join("tokens.txt").is_file() => dir("base"),
+            Model::Auto => dir("tiny"),
         };
-        let dir = format!("models/sherpa-onnx-moonshine-{size}-{}-quantized-2026-02-27", lang.code());
         let mut c = OfflineRecognizerConfig::default();
         c.model_config.moonshine.encoder = Some(model_file(format!("{dir}/encoder_model.ort"))?);
         c.model_config.moonshine.merged_decoder = Some(model_file(format!("{dir}/decoder_model_merged.ort"))?);

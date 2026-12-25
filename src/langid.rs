@@ -91,6 +91,10 @@ impl LangId {
             let secs = speech.len() as f64 / SAMPLE_RATE as f64;
             let lang = if secs >= 1.0 { self.identify(&speech) } else { None };
             details.push(Detail { at, speech: secs, lang });
+            // 두 지점이 같은 언어면 남은 지점을 봐도 결과가 바뀌지 않는다.
+            if agreed(&details) {
+                break;
+            }
         }
         Ok((vote(&details), details))
     }
@@ -118,6 +122,12 @@ fn collect_speech(media: &mut MediaAudio) -> Result<Vec<f32>, String> {
     }
     speech.truncate(want);
     Ok(speech)
+}
+
+/// 같은 언어가 두 번 나왔나(세 지점 다수결이 정해졌다)
+fn agreed(details: &[Detail]) -> bool {
+    let langs: Vec<&str> = details.iter().filter_map(|d| d.lang.as_deref()).collect();
+    langs.iter().any(|l| langs.iter().filter(|x| *x == l).count() >= 2)
 }
 
 /// 가장 많이 나온 언어. 같으면 앞 지점의 결과를 따른다.

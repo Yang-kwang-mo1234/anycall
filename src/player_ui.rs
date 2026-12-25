@@ -18,6 +18,12 @@ use windows::Win32::Foundation::HWND;
 const BAR_HEIGHT: f32 = 56.0;
 const HIDE_CONTROLS_AFTER: Duration = Duration::from_millis(2500);
 const SEEK_STEP: f64 = 5.0;
+/// 탐색 막대를 끄는 동안 영상을 옮기는 최소 간격
+const SCRUB_EVERY: Duration = Duration::from_millis(120);
+/// 탐색한 위치보다 이만큼 앞에서 분석을 시작한다(그 위치에 걸친 말을 앞부분부터 인식하도록).
+const ANALYSIS_LEAD: f64 = 3.0;
+/// 탐색한 위치가 번역을 마친 곳보다 이만큼(초) 넘게 앞이면 분석을 새 위치에서 다시 시작한다.
+const TRANSLATE_BACKLOG: f64 = 6.0;
 
 /// 음성 언어를 어떻게 정할지
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,12 +67,63 @@ struct Analysis {
     read: Arc<Mutex<f64>>,
 }
 
-/// 모델은 한 번 올리고 다시 쓴다.
+/// 한 번 불러와 다시 쓰는 모델 하나. 불러오는 동안 잠가 두므로 같은 모델을 두 번 불러오지 않는다
+/// (미리 불러오는 스레드가 잡고 있으면 분석 스레드는 끝날 때까지 기다린다).
+struct Slot<T>(Mutex<Option<Result<Arc<T>, String>>>);
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<T> Slot<T> {
+    fn get(&self, load: impl FnOnce() -> Result<T, String>) -> Result<Arc<T>, String> {
+        let mut g = self.0.lock().unwrap();
+        g.get_or_insert_with(|| load().map(Arc::new)).clone()
+    }
+
+    fn is_loaded(&self) -> bool {
+        // 불러오는 중이면 잠겨 있다.
+        self.0.try_lock().is_ok_and(|g| g.as_ref().is_some_and(|r| r.is_ok()))
+    }
+}
+
+/// 모델은 한 번 올리고 다시 쓴다. 모델마다 따로 잠가서 동시에 불러올 수 있다.
 #[derive(Default)]
 struct Models {
-    langid: Option<Arc<LangId>>,
-    recognizer: Option<(Lang, Arc<Recognizer>)>,
-    translator: Option<Arc<Translator>>,
+    langid: Slot<LangId>,
+    en: Slot<Recognizer>,
+    ja: Slot<Recognizer>,
+    translator: Slot<Translator>,
+}
+
+impl Models {
+    fn recognizer(&self, lang: Lang) -> &Slot<Recognizer> {
+        match lang {
+            Lang::En => &self.en,
+            Lang::Ja => &self.ja,
+        }
+    }
+
+    /// AI 자막에 쓸 모델을 뒤에서 미리, 모델마다 다른 스레드로 불러온다(파일을 열기 전에 시작해 첫 자막을 앞당긴다).
+    fn preload(self: &Arc<Self>, ai_lang: AiLang, model: Model) {
+        let spawn = |f: Box<dyn FnOnce(&Models) + Send>| {
+            let m = self.clone();
+            std::thread::spawn(move || f(&m));
+        };
+        match ai_lang {
+            AiLang::Off => return,
+            AiLang::Fixed(l) => spawn(Box::new(move |m| drop(m.recognizer(l).get(|| Recognizer::load(model, l))))),
+            AiLang::Auto => {
+                spawn(Box::new(|m| drop(m.langid.get(LangId::load))));
+                for l in [Lang::En, Lang::Ja] {
+                    spawn(Box::new(move |m| drop(m.recognizer(l).get(|| Recognizer::load(model, l)))));
+                }
+            }
+        }
+        spawn(Box::new(|m| drop(m.translator.get(Translator::load))));
+    }
 }
 
 /// 지금 보여 주는 자막
@@ -110,11 +167,15 @@ struct App {
     file_subs: Option<FileSubs>,
     store: Arc<Mutex<CueStore>>,
     ai: Arc<Mutex<AiState>>,
-    models: Arc<Mutex<Models>>,
+    models: Arc<Models>,
     analysis: Option<Analysis>,
     last_activity: Instant,
     /// 탐색 막대를 끄는 중이면 그 위치
     dragging: Option<f64>,
+    /// 끄는 동안 마지막으로 빠르게 옮긴 때와 위치
+    scrubbed: Option<(Instant, f64)>,
+    /// 마지막으로 탐색한 위치와 때
+    seek_to: Option<(f64, Instant)>,
     /// 자막을 이만큼 늦춘다(초, 음수면 앞당긴다).
     sub_delay: f64,
     toast: Option<(String, Instant)>,
@@ -133,6 +194,9 @@ fn hwnd_of(cc: &eframe::CreationContext<'_>) -> Result<HWND, String> {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        // 창을 만드는 동안 AI 자막 모델을 뒤에서 불러온다.
+        let models = Arc::new(Models::default());
+        models.preload(opts.ai_lang, opts.model);
         install_fonts(&cc.egui_ctx);
         let wake = |ctx: &egui::Context| {
             let ctx = ctx.clone();
@@ -155,10 +219,12 @@ impl App {
             file_subs: None,
             store: Arc::default(),
             ai: Arc::default(),
-            models: Arc::default(),
+            models,
             analysis: None,
             last_activity: Instant::now(),
             dragging: None,
+            scrubbed: None,
+            seek_to: None,
             sub_delay: 0.0,
             toast: None,
             play_error: None,
@@ -225,7 +291,7 @@ impl App {
         };
         if mode == Mode::Ai {
             let t = self.engine.time();
-            self.start_analysis((t - 1.0).max(0.0), ctx);
+            self.start_analysis((t - ANALYSIS_LEAD).max(0.0), ctx);
         }
     }
 
@@ -269,16 +335,20 @@ impl App {
         }
         if let Some(a) = &self.analysis {
             let read = *a.read.lock().unwrap();
+            // 번역은 앞에서부터 차례로 하므로, 번역을 마친 곳보다 한참 뒤로 건너뛰면 그 사이 문장을 기다리느라
+            // 늦어진다. 그때는 새 위치에서 다시 시작한다(인식은 빨라서 다시 해도 된다).
+            let ready = self.store.lock().unwrap().done_until(a.from).unwrap_or(a.from);
             // 지금 분석이 곧 닿을 위치면 그대로 둔다.
-            if !a.handle.is_finished() && a.from <= t && t <= read + 20.0 {
+            if !a.handle.is_finished() && a.from <= t && t <= read + 20.0 && t <= ready + TRANSLATE_BACKLOG {
                 return;
             }
         }
-        self.start_analysis((t - 1.0).max(0.0), ctx);
+        self.start_analysis((t - ANALYSIS_LEAD).max(0.0), ctx);
     }
 
     fn seek(&mut self, t: f64, ctx: &egui::Context) {
         self.engine.seek(t);
+        self.seek_to = Some((t, Instant::now()));
         self.follow_seek(t, ctx);
         self.touch();
     }
@@ -320,7 +390,11 @@ impl App {
         }
         for (key, m) in keys {
             self.touch();
-            let t = self.engine.time();
+            // 앞의 탐색이 끝나기 전에 또 누르면 그 목표에서 이어서 옮긴다.
+            let t = match self.seek_to {
+                Some((to, at)) if self.engine.is_seeking() && at.elapsed() < Duration::from_secs(2) => to,
+                _ => self.engine.time(),
+            };
             match key {
                 Key::Space => self.toggle_play(),
                 Key::ArrowLeft => self.seek(t - SEEK_STEP, ctx),
@@ -403,9 +477,10 @@ impl App {
         let mut y = rect.bottom() - if bar_visible { BAR_HEIGHT + 12.0 } else { rect.height() * 0.06 };
         let painter = ui.painter();
         for c in cues.iter().rev() {
-            let text = if c.ko.is_empty() { &c.src } else { &c.ko };
-            y = outlined(painter, text, ko_size, Color32::WHITE, wrap, rect.center().x, y);
-            if self.show_source && !c.src.is_empty() && c.src != c.ko {
+            // 번역을 기다리는 동안은 원문을 흐리게 보여 준다.
+            let (text, color) = if c.ko.is_empty() { (&c.src, Color32::from_gray(190)) } else { (&c.ko, Color32::WHITE) };
+            y = outlined(painter, text, ko_size, color, wrap, rect.center().x, y);
+            if self.show_source && !c.ko.is_empty() && !c.src.is_empty() && c.src != c.ko {
                 y = outlined(painter, &c.src, src_size, Color32::from_gray(200), wrap, rect.center().x, y);
             }
             y -= 6.0;
@@ -479,10 +554,17 @@ impl App {
                 let t = ((p.x - line.left()) / line.width()).clamp(0.0, 1.0) as f64 * dur;
                 self.dragging = Some(t);
                 self.touch();
+                // 끄는 동안 화면도 따라오도록 키프레임으로 빠르게 옮긴다(너무 자주 보내지 않는다).
+                let due = self.scrubbed.is_none_or(|(at, last)| at.elapsed() >= SCRUB_EVERY && (t - last).abs() > 0.2);
+                if resp.dragged() && due {
+                    self.engine.seek_fast(t);
+                    self.scrubbed = Some((Instant::now(), t));
+                }
             }
             if resp.drag_stopped() || resp.clicked() {
+                self.scrubbed = None;
                 if let Some(t) = self.dragging.take() {
-                    self.seek(t, ctx);
+                    self.seek(t, ctx); // 놓은 곳으로 정확히 옮긴다.
                 }
             }
         }
@@ -667,7 +749,7 @@ fn analysis_thread(
     model: Model,
     store: &Mutex<CueStore>,
     ai: &Mutex<AiState>,
-    models: &Mutex<Models>,
+    models: &Models,
     stop: &AtomicBool,
     read: &Mutex<f64>,
     ctx: &egui::Context,
@@ -683,13 +765,7 @@ fn analysis_thread(
         (AiLang::Fixed(l), _) | (AiLang::Auto, Some(l)) => l,
         (AiLang::Auto, None) => {
             status("음성 언어 확인 중…");
-            let id = {
-                let mut m = models.lock().unwrap();
-                match &m.langid {
-                    Some(id) => id.clone(),
-                    None => m.langid.insert(Arc::new(LangId::load()?)).clone(),
-                }
-            };
+            let id = models.langid.get(LangId::load)?;
             let (spoken, _) = id.detect_file(path)?;
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -715,18 +791,15 @@ fn analysis_thread(
         }
     };
     ai.lock().unwrap().lang = Some(lang);
-    let (recognizer, translator) = {
-        let mut m = models.lock().unwrap();
-        if !matches!(&m.recognizer, Some((l, _)) if *l == lang) {
-            status("음성 인식 모델 불러오는 중…");
-            m.recognizer = Some((lang, Arc::new(Recognizer::load(model, lang)?)));
-        }
-        if m.translator.is_none() {
-            status("번역 모델 불러오는 중…");
-            m.translator = Some(Arc::new(Translator::load()?));
-        }
-        (m.recognizer.as_ref().unwrap().1.clone(), m.translator.clone().unwrap())
-    };
+    let slot = models.recognizer(lang);
+    if !slot.is_loaded() {
+        status("음성 인식 모델 불러오는 중…");
+    }
+    let recognizer = slot.get(|| Recognizer::load(model, lang))?;
+    if !models.translator.is_loaded() {
+        status("번역 모델 불러오는 중…");
+    }
+    let translator = models.translator.get(Translator::load)?;
     status("");
     analyze::run(path, from, lang, recognizer, translator, stop, |p| {
         match p {

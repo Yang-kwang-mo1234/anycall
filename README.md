@@ -31,11 +31,11 @@
 .\scripts\download-models.ps1
 ```
 
-`-Base`를 주면 더 큰 Moonshine base 모델도 받습니다(`--model base`로 사용).
+`-Base`를 주면 더 큰 Moonshine base 모델도 받습니다. 일본어 base 모델이 있으면 일본어 음성은 자동으로 base로 인식합니다(tiny보다 눈에 띄게 정확하고 속도는 거의 같습니다). `--model tiny` 또는 `--model base`로 고정할 수 있습니다.
 
 ## 빌드
 
-llama.cpp를 C++ 소스부터 빌드하므로 첫 빌드는 몇 분 걸립니다. 스크립트가 Visual Studio의 CMake를 PATH에 넣고, Rust 바인딩 생성에 필요한 libclang을 잡은 뒤(`LIBCLANG_PATH`가 없으면 pip의 `libclang` 휠을 `target	ools`에 받습니다) cargo를 실행합니다.
+llama.cpp를 C++ 소스부터 빌드하므로 첫 빌드는 몇 분 걸립니다. 스크립트가 Visual Studio의 CMake를 PATH에 넣고, Rust 바인딩 생성에 필요한 libclang을 잡은 뒤(`LIBCLANG_PATH`가 없으면 pip의 `libclang` 휠을 `target\tools`에 받습니다) cargo를 실행합니다.
 
 ```powershell
 .\scripts\build.ps1
@@ -104,6 +104,19 @@ llama.cpp를 C++ 소스부터 빌드하므로 첫 빌드는 몇 분 걸립니다
 ### 번역 속도 조절
 
 번역은 CPU 논리 코어의 절반을 씁니다. `ANYCALL_LLM_THREADS`로 스레드 수를 바꿀 수 있습니다. `ANYCALL_LLAMA_LOG=1`을 주면 llama.cpp 로그를 보여 줍니다.
+
+번역 모델은 프로그램을 켤 때 뒤에서 미리 불러오고, 번역할 때마다 같은 지시문 부분의 계산 결과를 다시 씁니다.
+
+### GPU 번역 (선택)
+
+`gpu` 기능으로 빌드하면 번역을 GPU(Vulkan)로 돌립니다. 외장 GPU가 있는 PC용입니다. 내장 GPU(Ryzen 5 7530U의 Radeon)에서 재 보니 CPU보다 20~30% 느렸습니다.
+
+```powershell
+winget install KhronosGroup.VulkanSDK
+.\scripts\build.ps1 build --release --features gpu
+```
+
+결과는 `target\vulkan\release\anycall.exe`에 생깁니다. 이 빌드는 그래픽 드라이버의 `vulkan-1.dll`이 있어야 실행됩니다. `ANYCALL_LLM_GPU=0`을 주면 GPU 빌드에서도 CPU로 번역합니다.
 
 ## 알려진 한계
 

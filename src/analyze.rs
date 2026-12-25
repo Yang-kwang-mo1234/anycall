@@ -109,7 +109,7 @@ pub enum Progress {
     Read(f64),
     /// 이 위치(초)까지의 큐는 모두 나왔다(분석 시작 위치부터).
     Ready(f64),
-    /// 큐 하나가 완성됐다.
+    /// 큐 하나가 나왔다. `ko`가 비었으면 번역을 기다리는 원문이고, 번역이 오면 같은 시작 시각으로 다시 온다.
     Cue(Cue),
 }
 
@@ -158,10 +158,12 @@ pub fn run(
     // 번역을 기다리는 구간의 시작 시각(보낸 순서)
     let mut pending: VecDeque<f64> = VecDeque::new();
     let mut seg: Option<FileSegmenter> = None;
-    let on_segment = |s: Segment, pending: &mut VecDeque<f64>| {
+    let on_segment = |s: Segment, pending: &mut VecDeque<f64>, on_src: &mut dyn FnMut(Cue)| {
         let text = recognizer.decode(&s.samples);
         if !text.is_empty() {
             pending.push_back(s.start);
+            // 번역이 오기 전에 원문을 먼저 보여 준다(번역이 오면 바뀐다).
+            on_src(Cue { start: s.start, end: s.end, src: text.clone(), ko: String::new() });
             let _ = tx_src.send((s.start, s.end, text));
         }
     };
@@ -189,14 +191,14 @@ pub fn run(
             None => seg.insert(FileSegmenter::new(chunk.start)?),
         };
         read_to = chunk.start + chunk.samples.len() as f64 / SAMPLE_RATE as f64;
-        s.push(&chunk.samples, &mut |g| on_segment(g, &mut pending));
+        s.push(&chunk.samples, &mut |g| on_segment(g, &mut pending, &mut |c| on(Progress::Cue(c))));
         on(Progress::Read(read_to));
         receive(&mut pending, (read_to - VAD_LAG).max(from), false, &mut on);
     }
     let stopped = stop.load(Ordering::Relaxed);
     if !stopped {
         if let Some(s) = &mut seg {
-            s.flush(&mut |g| on_segment(g, &mut pending));
+            s.flush(&mut |g| on_segment(g, &mut pending, &mut |c| on(Progress::Cue(c))));
         }
         // 파일 끝: 남은 번역을 모두 받는다.
         while !pending.is_empty() && !stop.load(Ordering::Relaxed) {

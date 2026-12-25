@@ -34,13 +34,16 @@ impl CueStore {
     }
 
     /// 큐를 넣는다. 탐색 뒤 다시 분석해 같은 구간이 또 오면(시작이 0.3초 안) 버린다.
+    /// 다만 번역을 기다리던 원문 큐(`ko`가 빈 큐)는 번역된 큐로 바꾼다.
     pub fn insert(&mut self, cue: Cue) {
         let i = self.cues.partition_point(|c| c.start < cue.start);
         let dup = |c: &Cue| (c.start - cue.start).abs() < 0.3;
-        if self.cues.get(i).is_some_and(dup) || i > 0 && dup(&self.cues[i - 1]) {
-            return;
+        let found = [Some(i), i.checked_sub(1)].into_iter().flatten().find(|&j| self.cues.get(j).is_some_and(dup));
+        match found {
+            Some(j) if self.cues[j].ko.is_empty() && !cue.ko.is_empty() => self.cues[j] = cue,
+            Some(_) => {}
+            None => self.cues.insert(i, cue),
         }
-        self.cues.insert(i, cue);
     }
 
     /// 분석을 마친 구간을 기록한다.
@@ -130,6 +133,16 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s.active(2.3).len(), 1); // 최소 1.5초 보여 준다
         assert!(s.active(2.6).is_empty());
+    }
+
+    #[test]
+    fn translation_replaces_pending_source() {
+        let mut s = CueStore::generated();
+        s.insert(Cue { start: 1.0, end: 2.0, src: "hi".into(), ko: String::new() });
+        s.insert(Cue { start: 1.0, end: 2.0, src: "hi".into(), ko: "안녕".into() });
+        s.insert(Cue { start: 1.1, end: 2.0, src: "hi".into(), ko: String::new() }); // 다시 분석한 원문은 번역을 덮지 않는다
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.active(1.5)[0].ko, "안녕");
     }
 
     #[test]

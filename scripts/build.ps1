@@ -26,5 +26,24 @@ if (-not $env:LIBCLANG_PATH) {
 }
 
 if ($args.Count -eq 0) { $args = @("build", "--release") }
+
+# GPU 번역(--features gpu, Vulkan): Visual Studio 생성기는 llama.cpp의 셰이더 생성 하위 프로젝트에서
+#   실패하므로(TrackFileAccess=false와 충돌) Ninja와 VS 개발자 환경을 쓴다. Vulkan SDK가 필요하다.
+if ($args -match "gpu") {
+    if (-not $env:VULKAN_SDK) {
+        $env:VULKAN_SDK = [Environment]::GetEnvironmentVariable("VULKAN_SDK", "Machine")
+        if (-not $env:VULKAN_SDK) { throw "Vulkan SDK가 없습니다. winget install KhronosGroup.VulkanSDK" }
+    }
+    $Vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $Vs = & $Vswhere -latest -products * -property installationPath
+    $Vcvars = Join-Path $Vs "VC\Auxiliary\Build\vcvars64.bat"
+    & cmd /c "`"$Vcvars`" >nul && set" | ForEach-Object {
+        if ($_ -match "^([^=]+)=(.*)$") { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
+    }
+    $env:PATH = "$env:VULKAN_SDK\Bin;$Vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:PATH"
+    $env:CMAKE_GENERATOR = "Ninja"
+    # CPU 빌드와 섞이지 않게 따로 둔다.
+    if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $Root "target\vulkan" }
+}
 Push-Location $Root
 try { & cargo @args; exit $LASTEXITCODE } finally { Pop-Location }
